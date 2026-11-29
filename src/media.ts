@@ -26,10 +26,16 @@ export type InboundMedia = {
 /**
  * The slice of DSH's AttachmentStore this plugin needs. Declared structurally
  * so the plugin does not hard-depend on @deepseek-ai/dsh-attachment.
+ *
+ * `fileHostPath` is the read-only execution-world path of a stored file. The
+ * attachment service deliberately keeps file **bytes** out of provider
+ * requests: the model receives a handle text naming the file plus this path,
+ * not a content block. That is why `buildMediaBlocks` renders files as text.
  */
 export type AttachmentStoreLike = {
   saveImage(input: { data: Uint8Array; mediaType: string; name?: string }): Promise<unknown>;
   saveFile(input: { data: Uint8Array; name?: string }): Promise<unknown>;
+  fileHostPath?(ref: unknown): string | undefined;
 };
 
 function extensionOf(nameOrUrl: string): string {
@@ -128,9 +134,12 @@ export async function downloadMedia(
   logger: Logger,
   maxBytes = 20 * 1024 * 1024,
   timeoutMs = 30_000,
+  externalSignal?: AbortSignal,
 ): Promise<{ data: Uint8Array; mediaType?: string } | undefined> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onAbort = (): void => controller.abort(externalSignal?.reason);
+  externalSignal?.addEventListener('abort', onAbort, { once: true });
   try {
     const response = await fetch(media.url, { signal: controller.signal });
     if (!response.ok) {
@@ -154,38 +163,68 @@ export async function downloadMedia(
     return undefined;
   } finally {
     clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onAbort);
   }
 }
 
 /**
  * Persist downloaded media into the DSH attachment store and build the content
- * blocks the agent understands. Images become `image` blocks, everything else a
- * `file` block. Unsupported images (e.g. heic) degrade to file blocks so the
- * bytes are still reachable through the saved path.
+ * blocks the agent understands.
+ *
+ * - Images become `image` blocks (the model can actually see them).
+ * - Files become a **text handle**: the attachment service keeps file bytes out
+ *   of provider requests and the model reads the stored file through a
+ *   read-only path on demand. Emitting a `{type:'file'}` block would be an
+ *   unknown content block and the file would silently vanish.
+ * - Failures degrade to a text note so the model still knows something was
+ *   attached instead of getting a message that looks attachment-free.
  */
 export async function buildMediaBlocks(params: {
   body: YuanbaoMsgBodyElement[];
   attachments?: AttachmentStoreLike;
   logger: Logger;
+  /** Exchange a resource-id URL for a downloadable COS URL (direct GET is 401). */
+  resolveUrl?: (rawUrl: string) => Promise<string | undefined>;
+  signal?: AbortSignal;
 }): Promise<ContentBlock[]> {
-  const { body, attachments, logger } = params;
-  if (!attachments) {
-    const medias = extractMedias(body);
-    if (medias.length > 0) {
-      logger.warn(`media skipped: attachment store unavailable; count=${medias.length}`);
-    }
-    return [];
-  }
+  const { body, attachments, logger, resolveUrl, signal } = params;
   const medias = extractMedias(body);
-  const blocks: ContentBlock[] = [];
-  logger.info(`buildMediaBlocks: extracted=${medias.length}; bodyLen=${body.length}`);
-  for (const m of medias) {
-    logger.info(`buildMediaBlocks: media kind=${m.kind}; url=${m.url.slice(0, 120)}; name=${m.name}`);
+  if (medias.length === 0) return [];
+
+  if (!attachments) {
+    logger.warn(`media skipped: attachment store unavailable; count=${medias.length}`);
+    return medias.map(m => textBlock(`[${m.kind}: ${m.name}（附件存储不可用，内容未保存）]`));
   }
 
+  const blocks: ContentBlock[] = [];
+  logger.info(`buildMediaBlocks: extracted=${medias.length}; bodyLen=${body.length}`);
+
   for (const media of medias) {
-    const downloaded = await downloadMedia(media, logger);
-    if (!downloaded) continue;
+    if (signal?.aborted) {
+      logger.warn(`media processing aborted: ${media.name}`);
+      break;
+    }
+    logger.info(`buildMediaBlocks: media kind=${media.kind}; url=${media.url.slice(0, 120)}; name=${media.name}`);
+
+    // 入站媒体给的是 hunyuan resourceId 地址，直接 GET 返回 401；
+    // 必须先换成真正的 COS 地址再下载。
+    let effective = media;
+    if (resolveUrl && media.url.includes('resourceId=')) {
+      const resolved = await resolveUrl(media.url);
+      if (resolved) {
+        effective = { ...media, url: resolved };
+        logger.info(`media url resolved: name=${media.name}`);
+      } else {
+        logger.warn(`media url unresolved, trying raw: name=${media.name}`);
+      }
+    }
+
+    const downloaded = await downloadMedia(effective, logger, undefined, undefined, signal);
+    if (!downloaded) {
+      blocks.push(textBlock(`[${media.kind}: ${media.name}（下载失败）]`));
+      continue;
+    }
+
     try {
       const guessed = media.kind === 'image' ? guessImageMediaType(media.name) : undefined;
       const mediaType = guessed ?? downloaded.mediaType;
@@ -195,13 +234,25 @@ export async function buildMediaBlocks(params: {
         logger.info(`media attached as image: ${media.name}; bytes=${downloaded.data.byteLength}`);
         continue;
       }
+
       const ref = await attachments.saveFile({ data: downloaded.data, name: media.name });
-      blocks.push({ type: 'file', attachment: ref } as unknown as ContentBlock);
-      logger.info(`media attached as file: ${media.name}; bytes=${downloaded.data.byteLength}`);
+      const hostPath = attachments.fileHostPath?.(ref);
+      const handle = hostPath
+        ? `[文件: ${media.name}（${downloaded.data.byteLength} 字节）] 只读路径: ${hostPath}`
+        : `[文件: ${media.name}（${downloaded.data.byteLength} 字节）] 已保存为附件，可用文件读取工具按名称定位`;
+      blocks.push(textBlock(handle));
+      logger.info(`media attached as file handle: ${media.name}; bytes=${downloaded.data.byteLength}; path=${hostPath ?? '(none)'}`);
     } catch (error) {
-      logger.warn(`media persist failed: ${media.name}; ${error instanceof Error ? error.message : String(error)}`);
+      const reason = error instanceof Error ? error.message : String(error);
+      logger.warn(`media persist failed: ${media.name}; ${reason}`);
+      blocks.push(textBlock(`[${media.kind}: ${media.name}（保存失败: ${reason}）]`));
     }
   }
 
   return blocks;
+}
+
+/** Small helper so every degradation path produces a text block. */
+function textBlock(text: string): ContentBlock {
+  return { type: 'text', text } as ContentBlock;
 }

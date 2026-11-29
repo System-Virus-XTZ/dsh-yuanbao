@@ -92,6 +92,9 @@ export function parseQuote(cloudCustomData: string | undefined): QuoteInfo | und
  *
  * 媒体引用的 desc 是空的，只能靠 quote.id 去本地媒体历史里找。
  * 找不到就返回 undefined —— 这时调用方会退化成 `[image]` 这样的标签。
+ *
+ * 被引用的是**已撤回**的消息时一律返回空：用户撤回图就是不希望它再被
+ * 看见，把它当附件递给模型等于绕过撤回。
  */
 export function resolveQuoteMedia(
   quote: QuoteInfo,
@@ -102,6 +105,7 @@ export function resolveQuoteMedia(
 
   const entry = findMediaByMessageId(chatKey, quote.id);
   if (!entry || entry.medias.length === 0) return [];
+  if (entry.recalled) return [];
 
   const label = TYPE_LABEL[type] ?? 'media';
   const kind: 'image' | 'file' = type === ImClientMessageType.MT_PIC ? 'image' : 'file';
@@ -133,10 +137,20 @@ export function resolveQuoteMedia(
  *   > [引用 @某人 的消息]:
  *   >[image]
  */
-export function formatQuoteContext(quote: QuoteInfo, medias?: InboundMedia[]): string {
+export function formatQuoteContext(
+  quote: QuoteInfo,
+  medias?: InboundMedia[],
+  recalled?: { by?: string },
+): string {
   let senderPart = '';
   if (quote.sender_nickname) senderPart = ` from ${quote.sender_nickname}`;
   else if (quote.sender_id) senderPart = ` from ${quote.sender_id}`;
+
+  // 被引用的是已撤回的消息：原内容本身就不该再展开。
+  if (recalled) {
+    const by = recalled.by ? `，操作者 ${recalled.by}` : '';
+    return `> [引用消息${senderPart}]:\n>[该消息已被撤回${by}，原内容不再提供]`;
+  }
 
   let desc = quote.desc?.trim() || '';
 
@@ -152,7 +166,6 @@ export function formatQuoteContext(quote: QuoteInfo, medias?: InboundMedia[]): s
       desc = `[${label}]`;
     }
   }
-
   if (desc.length > QUOTE_DESC_MAX_LENGTH) {
     desc = `${desc.slice(0, QUOTE_DESC_MAX_LENGTH)}...(truncated)`;
   }

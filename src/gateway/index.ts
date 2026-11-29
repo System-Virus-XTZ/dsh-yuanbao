@@ -2,7 +2,7 @@ import { getSignToken, clearTokenCache } from './auth.js';
 import { decodeInboundMessage } from './protocol/biz-codec.js';
 import { YuanbaoWsClient } from './protocol/client.js';
 import type { WsAuthBindResult, WsClientState, WsPushEvent } from './protocol/types.js';
-import type { Logger, ResolvedYuanbaoAccount, YuanbaoDshConfig, YuanbaoInboundMessage, YuanbaoMsgBodyElement } from '../types.js';
+import type { Logger, ResolvedYuanbaoAccount, YuanbaoInboundMessage, YuanbaoMsgBodyElement } from '../types.js';
 import type { LogSink } from '../logger.js';
 
 export type GatewayDispatch = {
@@ -24,12 +24,18 @@ export class YuanbaoGateway {
    */
   private activeAccount: ResolvedYuanbaoAccount | undefined;
 
+  /**
+   * @param initialAccount - 该网关绑定的账号。bridge 为每个 bot 各建一个网关，
+   *   因此账号由外部构造后传入，而不是在 start() 里从 config 现推。
+   */
   constructor(
-    private readonly config: YuanbaoDshConfig,
+    initialAccount: ResolvedYuanbaoAccount,
     private readonly logger: Logger,
     private readonly logSink: LogSink,
     private readonly onDispatch: (event: GatewayDispatch) => void,
-  ) {}
+  ) {
+    this.activeAccount = initialAccount;
+  }
 
   /** The resolved account, available after `start()`. */
   get account(): ResolvedYuanbaoAccount | undefined {
@@ -37,11 +43,11 @@ export class YuanbaoGateway {
   }
 
   async start(): Promise<YuanbaoWsClient | undefined> {
-    const account = this.resolveAccount();
-    this.activeAccount = account;
-    this.logger.info(`gateway start; configured=${account.configured}; ws=${account.wsGatewayUrl}`);
+    const account = this.activeAccount;
+    if (!account) return undefined;
+    this.logger.info(`gateway start [${account.accountId}]; configured=${account.configured}; ws=${account.wsGatewayUrl}`);
     if (!account.enabled || !account.configured) {
-      this.logger.warn('channel inactive: missing YUANBAO_APP_KEY/YUANBAO_APP_SECRET or YUANBAO_TOKEN');
+      this.logger.warn(`channel inactive [${account.accountId}]: missing YUANBAO_APP_KEY/YUANBAO_APP_SECRET or YUANBAO_TOKEN`);
       return undefined;
     }
 
@@ -92,24 +98,6 @@ export class YuanbaoGateway {
 
   getClient(): YuanbaoWsClient | undefined {
     return this.client;
-  }
-
-  private resolveAccount(): ResolvedYuanbaoAccount {
-    const token = this.config.token?.trim();
-    return {
-      accountId: 'default',
-      enabled: true,
-      configured: Boolean(token || (this.config.appKey && this.config.appSecret)),
-      appKey: this.config.appKey || undefined,
-      appSecret: this.config.appSecret || undefined,
-      token: token || undefined,
-      botId: this.config.botId || undefined,
-      apiDomain: this.config.apiDomain,
-      wsGatewayUrl: this.config.wsGatewayUrl,
-      routeEnv: this.config.routeEnv,
-      wsMaxReconnectAttempts: this.config.maxReconnectAttempts,
-      config: this.config,
-    };
   }
 
   private async resolveAuth(account: ResolvedYuanbaoAccount) {
@@ -207,29 +195,44 @@ function decodeFromRawDataJson(rawData: Uint8Array, pushType: string, logger?: L
 }
 
 function decodeFromContent(pushEvent: WsPushEvent): InboundResult | null {
-  const msgBody = parsePushContentToMsgBody(pushEvent.content);
-  if (!msgBody) return null;
   let parsedContent: Record<string, unknown> = {};
   try {
     parsedContent = JSON.parse(pushEvent.content as string) as Record<string, unknown>;
   } catch {
     parsedContent = {};
   }
-  const chatType = parsedContent.group_code ? 'group' : 'c2c';
+
+  const msgBody = parsePushContentToMsgBody(pushEvent.content);
+  // 撤回事件没有 msg_body（只有 recall_msg_seq_list），不能因为解析不到
+  // 正文就把它丢掉，否则撤回监控永远收不到事件。
+  const isRecall = /recall/i.test(String(parsedContent.callback_command ?? ''));
+  if (!msgBody && !isRecall) return null;
+
+  const recallList = (parsedContent.recall_msg_seq_list ?? parsedContent.MsgSeqList) as
+    | Array<{ msg_seq?: number; msg_id?: string; msgId?: string }>
+    | undefined;
+
+  const chatType = (parsedContent.group_code ?? parsedContent.GroupId) ? 'group' : 'c2c';
   const logExt = parsedContent.log_ext as { trace_id?: string } | undefined;
   return {
     msg: {
-      callback_command: chatType === 'group' ? 'Group.CallbackAfterSendMsg' : 'C2C.CallbackAfterSendMsg',
+      // 保留平台给的原始 callback_command：网关下游要靠它区分普通消息、
+      // 撤回事件等，硬编码成 CallbackAfterSendMsg 会让撤回事件看起来像普通消息。
+      callback_command: (parsedContent.callback_command as string | undefined)
+        ?? (chatType === 'group' ? 'Group.CallbackAfterSendMsg' : 'C2C.CallbackAfterSendMsg'),
       from_account: parsedContent.from_account as string | undefined,
       to_account: parsedContent.to_account as string | undefined,
-      group_code: parsedContent.group_code as string | undefined,
-      msg_body: msgBody,
+      group_code: (parsedContent.group_code ?? parsedContent.GroupId) as string | undefined,
+      group_name: parsedContent.group_name as string | undefined,
+      sender_nickname: (parsedContent.sender_nickname ?? parsedContent.Operator_Account) as string | undefined,
+      msg_body: msgBody ?? [],
       msg_key: parsedContent.msg_key as string | undefined,
       msg_id: parsedContent.msg_id as string | undefined,
       msg_seq: parsedContent.msg_seq as number | undefined,
       msg_time: parsedContent.msg_time as number | undefined,
       trace_id: logExt?.trace_id ?? (parsedContent.trace_id as string | undefined),
       seq_id: parsedContent.seq_id as string | undefined,
+      ...(Array.isArray(recallList) ? { recall_msg_seq_list: recallList } : {}),
     },
     chatType,
   };

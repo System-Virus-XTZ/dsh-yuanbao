@@ -54,6 +54,11 @@ export type UploadDeps = {
   logger: Logger;
   /** Resolve (and refresh) the HTTP auth headers for this account. */
   resolveAuth: (account: ResolvedYuanbaoAccount) => Promise<HttpAuth>;
+  /**
+   * 取消信号：工具调用被中止时，上传不应继续跑完。
+   * fetch 会把它转成 AbortError，调用方按失败处理。
+   */
+  signal?: AbortSignal;
 };
 
 function hmacSha1(key: string, message: string): string {
@@ -108,13 +113,15 @@ async function requestUploadInfo(
   fileName: string,
   fileId: string,
 ): Promise<CosUploadConfig> {
-  const { account, logger, resolveAuth } = deps;
+  const { account, logger, resolveAuth, signal } = deps;
   const url = `https://${account.apiDomain}${UPLOAD_INFO_PATH}`;
 
   for (let attempt = 0; attempt <= HTTP_AUTH_RETRY_MAX; attempt += 1) {
+    signal?.throwIfAborted();
     const auth = await resolveAuth(account);
     const response = await fetch(url, {
       method: 'POST',
+      ...(signal ? { signal } : {}),
       headers: {
         'Content-Type': 'application/json',
         'X-ID': auth.botId,
@@ -164,6 +171,7 @@ async function putObject(
   fileName: string,
   mediaType: string,
   logger: Logger,
+  signal?: AbortSignal,
 ): Promise<void> {
   const pathname = key.startsWith('/') ? key : `/${key}`;
   if (!config.region) {
@@ -202,6 +210,7 @@ async function putObject(
   // fetch sets Host/Content-Length itself; passing them trips undici.
   const response = await fetch(`https://${host}${pathname}`, {
     method: 'PUT',
+    ...(signal ? { signal } : {}),
     headers: { ...extraHeaders, Authorization: authorization },
     body: body as unknown as BodyInit,
   });
@@ -343,7 +352,7 @@ export async function buildMediaMessageBody(params: {
   // `location` is the object key; the platform assigns it, so it must not be
   // replaced with the resource id (that is a separate handle).
   const key = typeof config.location === 'string' && config.location ? config.location : fileId;
-  await putObject(config, key, data, name, mediaType, deps.logger);
+  await putObject(config, key, data, name, mediaType, deps.logger, deps.signal);
 
   // Prefer the platform-provided public URL; fall back to the COS object URL.
   const url = (typeof config.resourceUrl === 'string' && config.resourceUrl)

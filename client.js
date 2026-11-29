@@ -53,6 +53,12 @@ select.yb-input{font-family:inherit;cursor:pointer;appearance:none;background-im
 .yb-loading{color:var(--dsw-alias-text-secondary,#6b7280);font-size:13px}
 .yb-badge{font-weight:400;font-size:12px;color:#0ea472;font-family:ui-monospace,Menlo,monospace}
 .yb-badge.empty{color:#9aa3ae}
+.yb-row{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;padding:12px 0;border-bottom:1px solid var(--dsw-alias-border-base,#e5e7eb)}
+.yb-row:last-child{border-bottom:0}
+.yb-row-body{flex:1;min-width:0}
+.yb-row-name{font-weight:600;margin-bottom:2px}
+.yb-row-hint{font-size:12.5px;color:var(--dsw-alias-text-secondary,#6b7280)}
+.yb-check{width:18px;height:18px;accent-color:#3a6ff0;cursor:pointer;flex:0 0 auto;margin-top:2px}
 `
 
     async function asJson(res) {
@@ -76,6 +82,13 @@ select.yb-input{font-family:inherit;cursor:pointer;appearance:none;background-im
       const [appSecret, setAppSecret] = useState('')
       const [token, setToken] = useState('')
       const [cred, setCred] = useState({ hasAppKey: false, hasAppSecret: false, hasToken: false, appKey: '', appSecret: '', token: '', botId: '' })
+      // 行为开关：撤回标注 / 消息日志 / @全体上限
+      const [recallTrack, setRecallTrack] = useState(true)
+      const [msgLogEnabled, setMsgLogEnabled] = useState(true)
+      const [atAllLimit, setAtAllLimit] = useState(20)
+      const [floodEnabled, setFloodEnabled] = useState(true)
+      // 多 bot：只读列表（增删改在插件配置的 accounts 里）
+      const [accounts, setAccounts] = useState([])
       const [loading, setLoading] = useState(true)
       const [saving, setSaving] = useState(false)
       const [msg, setMsg] = useState(null) // { kind: 'ok'|'err', text }
@@ -95,6 +108,11 @@ select.yb-input{font-family:inherit;cursor:pointer;appearance:none;background-im
             token: d.token || '',
             botId: d.botId || '',
           })
+          setRecallTrack(d.recallTrack !== false)
+          setMsgLogEnabled(d.msgLogEnabled !== false)
+          setAtAllLimit(typeof d.atAllLimit === 'number' ? d.atAllLimit : 20)
+          setFloodEnabled(d.floodEnabled !== false)
+          setAccounts(Array.isArray(d.accounts) ? d.accounts : [])
           // 输入框保持空白 —— 留空代表"不修改"
           setAppKey('')
           setAppSecret('')
@@ -157,10 +175,19 @@ select.yb-input{font-family:inherit;cursor:pointer;appearance:none;background-im
               appKey: appKey.trim(),
               appSecret: appSecret.trim(),
               token: token.trim(),
+              recallTrack,
+              msgLogEnabled,
+              atAllLimit: Number(atAllLimit) || 0,
+              floodEnabled,
             }),
           }))
           setMode(d.sessionMode === 'pinned' ? 'pinned' : 'per-peer')
           setPinned(d.pinnedSessionId || '')
+          setRecallTrack(d.recallTrack !== false)
+          setMsgLogEnabled(d.msgLogEnabled !== false)
+          setAtAllLimit(typeof d.atAllLimit === 'number' ? d.atAllLimit : 20)
+          setFloodEnabled(d.floodEnabled !== false)
+          setAccounts(Array.isArray(d.accounts) ? d.accounts : [])
           setAppKey('')
           setAppSecret('')
           setToken('')
@@ -174,7 +201,7 @@ select.yb-input{font-family:inherit;cursor:pointer;appearance:none;background-im
         } finally {
           setSaving(false)
         }
-      }, [mode, pinned, appKey, appSecret, token])
+      }, [mode, pinned, appKey, appSecret, token, recallTrack, msgLogEnabled, atAllLimit, floodEnabled])
 
       if (loading) return h('div', { className: 'yb-wrap' }, h('div', { className: 'yb-loading' }, '读取中…'))
 
@@ -191,6 +218,22 @@ select.yb-input{font-family:inherit;cursor:pointer;appearance:none;background-im
             h('div', { className: 'yb-opt-name' }, name),
             h('div', { className: 'yb-opt-hint' }, hint),
           ),
+        )
+
+      // 开关行：右侧一个复选框，点名字也能切换
+      const row = (name, hint, checked, onChange) =>
+        h('div', { className: 'yb-row', onClick: () => onChange(!checked), role: 'button', tabIndex: 0 },
+          h('div', { className: 'yb-row-body' },
+            h('div', { className: 'yb-row-name' }, name),
+            h('div', { className: 'yb-row-hint' }, hint),
+          ),
+          h('input', {
+            className: 'yb-check',
+            type: 'checkbox',
+            checked,
+            onClick: (e) => e.stopPropagation(),
+            onChange: (e) => onChange(e.target.checked),
+          }),
         )
 
       return h('div', { className: 'yb-wrap' },
@@ -226,6 +269,46 @@ select.yb-input{font-family:inherit;cursor:pointer;appearance:none;background-im
           h('div', { className: 'yb-actions' },
             h('button', { className: 'yb-btn', onClick: save, disabled: saving }, saving ? '保存中…' : '保存'),
             h('button', { className: 'yb-btn ghost', onClick: load, disabled: saving }, '重新读取'),
+            msg ? h('span', { className: 'yb-msg ' + msg.kind }, msg.text) : null,
+          ),
+        ),
+
+        // ── 行为 ──
+        h('div', { className: 'yb-card' },
+          h('h3', { className: 'yb-title' }, '行为'),
+          h('p', { className: 'yb-desc' }, '这些开关立即生效，并写进本地设置文件（重启后保留）。'),
+
+          row('撤回标注',
+            '群成员撤回消息时，不往群里发任何东西，而是把群聊历史里那条消息标成「已撤回」（含撤回者），下次 @ 我时我会知道它已作废。',
+            recallTrack, setRecallTrack),
+
+          row('消息日志',
+            '把收发消息写入本地 JSONL（~/.dsh/.yuanbao-msglog/），可用 yuanbao_message_log 工具查询或统计。',
+            msgLogEnabled, setMsgLogEnabled),
+
+          row('刷屏引擎',
+            '允许 agent 调用 yuanbao_flood 把一条文本按 15 种风格反复发送。有次数上限和并发限制，可随时停止。',
+            floodEnabled, setFloodEnabled),
+
+          h('div', { className: 'yb-row' },
+            h('div', { className: 'yb-row-body' },
+              h('div', { className: 'yb-row-name' }, '@全体上限'),
+              h('div', { className: 'yb-row-hint' },
+                '一次 @全体 最多 @ 多少人（0 = 不限制）。超过 20 人会分多条发送。'),
+            ),
+            h('input', {
+              className: 'yb-input',
+              style: { width: '92px', flex: '0 0 auto' },
+              type: 'number',
+              min: 0,
+              max: 200,
+              value: String(atAllLimit),
+              onChange: (e) => setAtAllLimit(e.target.value),
+            }),
+          ),
+
+          h('div', { className: 'yb-actions' },
+            h('button', { className: 'yb-btn', onClick: save, disabled: saving }, saving ? '保存中…' : '保存'),
             msg ? h('span', { className: 'yb-msg ' + msg.kind }, msg.text) : null,
           ),
         ),
@@ -307,6 +390,31 @@ select.yb-input{font-family:inherit;cursor:pointer;appearance:none;background-im
             msg ? h('span', { className: 'yb-msg ' + msg.kind }, msg.text) : null,
           ),
         ),
+
+        // ── 多 Bot（只读）──
+        accounts.length > 0
+          ? h('div', { className: 'yb-card' },
+              h('h3', { className: 'yb-title' }, '多 Bot'),
+              h('p', { className: 'yb-desc' },
+                '以下账号各自独立连接、独立会话（同一群里也不会共享上下文）。'
+                + '增删改请编辑插件配置里的 accounts，重启 DSH 生效。'),
+              accounts.map((a) =>
+                h('div', { key: a.id, className: 'yb-row' },
+                  h('div', { className: 'yb-row-body' },
+                    h('div', { className: 'yb-row-name' },
+                      (a.label || a.id) + (a.enabled === false ? '（已停用）' : ''),
+                    ),
+                    h('div', { className: 'yb-row-hint' },
+                      'id: ' + a.id
+                      + ' · 凭据: ' + (a.hasAppKey && a.hasAppSecret ? 'AppKey/Secret' : a.hasToken ? 'Token' : '未设置'),
+                    ),
+                  ),
+                ),
+              ),
+              h('div', { className: 'yb-tip' },
+                accounts.length + ' 个额外账号；顶层 AppKey/AppSecret 对应的默认 bot 单列在「凭据」里。'),
+            )
+          : null,
       )
     }
 

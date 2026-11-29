@@ -1,3 +1,4 @@
+import { homedir as osHomedir } from 'node:os';
 import type { Context } from '@deepseek-ai/cordis';
 import { ConfigSchema } from './config.js';
 import type { DshAgentRegistry, Logger, YuanbaoDshConfig } from './types.js';
@@ -35,12 +36,23 @@ type PersistedSettings = {
   appSecret?: string;
   /** 预签名 token（可选，有就优先用） */
   token?: string;
+  /** 撤回标注开关（只标历史，不发通知） */
+  recallTrack?: boolean;
+  /** 消息日志开关 */
+  msgLogEnabled?: boolean;
+  /** @全体 人数上限 */
+  atAllLimit?: number;
+  /** 刷屏引擎开关 */
+  floodEnabled?: boolean;
 };
 
 function settingsPath(): string {
   // 跟随 DSH 家目录，默认 ~/.dsh
+  // 顺序：DSH_HOME → $HOME/.dsh → os.homedir()/.dsh。
+  // 最后一级不能省：systemd 起的进程经常没有 HOME（本机 dsh.service 就是），
+  // 少了它整个持久化会静默失效 —— 文件写不出来，也不会报错。
   const home = process.env.DSH_HOME
-    || (process.env.HOME ? `${process.env.HOME}/.dsh` : '');
+    || (process.env.HOME ? `${process.env.HOME}/.dsh` : `${osHomedir()}/.dsh`);
   if (!home) return '';
   return `${home}/${SETTINGS_FILE}`;
 }
@@ -89,6 +101,12 @@ export async function apply(ctx: Context, config: YuanbaoDshConfig): Promise<voi
   if (persisted.appKey) resolvedConfig.appKey = persisted.appKey;
   if (persisted.appSecret) resolvedConfig.appSecret = persisted.appSecret;
   if (persisted.token) resolvedConfig.token = persisted.token;
+  if (typeof persisted.recallTrack === 'boolean') resolvedConfig.recallTrack = persisted.recallTrack;
+  if (typeof persisted.msgLogEnabled === 'boolean') resolvedConfig.msgLogEnabled = persisted.msgLogEnabled;
+  if (typeof persisted.atAllLimit === 'number' && Number.isFinite(persisted.atAllLimit)) {
+    resolvedConfig.atAllLimit = persisted.atAllLimit;
+  }
+  if (typeof persisted.floodEnabled === 'boolean') resolvedConfig.floodEnabled = persisted.floodEnabled;
 
   // 恢复上次运行留下的群聊历史。
   // 不恢复的话，每次重启 agent 都会「失忆」——群里的上下文全没了。
@@ -161,6 +179,20 @@ export async function apply(ctx: Context, config: YuanbaoDshConfig): Promise<voi
       hasToken: Boolean(resolvedConfig.token),
       apiDomain: resolvedConfig.apiDomain ?? '',
       botId: resolvedConfig.botId ?? '',
+      recallTrack: resolvedConfig.recallTrack !== false,
+      msgLogEnabled: resolvedConfig.msgLogEnabled !== false,
+      atAllLimit: resolvedConfig.atAllLimit ?? 20,
+      floodEnabled: resolvedConfig.floodEnabled !== false,
+      // 多 bot 列表：只读展示。增删改走配置文件（这里没有「新建连接」的
+      // 交互，凭据也不回显）。
+      accounts: (resolvedConfig.accounts ?? []).map(input => ({
+        id: input.id,
+        label: input.label ?? input.id,
+        enabled: input.enabled !== false,
+        hasAppKey: Boolean(input.appKey),
+        hasAppSecret: Boolean(input.appSecret),
+        hasToken: Boolean(input.token),
+      })),
     });
 
     webServer.register({
@@ -186,6 +218,26 @@ export async function apply(ctx: Context, config: YuanbaoDshConfig): Promise<voi
             // 下一次 getOrCreate 就会按新模式算 key，不需要重启插件。
             if (mode !== undefined) resolvedConfig.sessionMode = mode;
             if (typeof pinned === 'string') resolvedConfig.pinnedSessionId = pinned.trim();
+
+            // ── 行为开关 ──
+            // 这三个直接影响下一条消息的处理方式，改内存即可生效，无需重连。
+            if (typeof parsed.recallTrack === 'boolean') {
+              resolvedConfig.recallTrack = parsed.recallTrack;
+            }
+            if (typeof parsed.msgLogEnabled === 'boolean') {
+              resolvedConfig.msgLogEnabled = parsed.msgLogEnabled;
+            }
+            if (typeof parsed.floodEnabled === 'boolean') {
+              resolvedConfig.floodEnabled = parsed.floodEnabled;
+            }
+            if (parsed.atAllLimit !== undefined) {
+              const n = Number(parsed.atAllLimit);
+              if (!Number.isFinite(n) || n < 0 || n > 200) {
+                json(res, 400, { ok: false, error: 'atAllLimit 必须是 0-200 之间的数字（0 = 不限制）' });
+                return;
+              }
+              resolvedConfig.atAllLimit = Math.floor(n);
+            }
 
             // ── 凭据 ──
             // 前端传空字符串表示「不改」，传 __clear__ 表示「清空」。
@@ -216,6 +268,10 @@ export async function apply(ctx: Context, config: YuanbaoDshConfig): Promise<voi
                 appKey: resolvedConfig.appKey,
                 appSecret: resolvedConfig.appSecret,
                 token: resolvedConfig.token,
+                recallTrack: resolvedConfig.recallTrack !== false,
+                msgLogEnabled: resolvedConfig.msgLogEnabled !== false,
+                atAllLimit: resolvedConfig.atAllLimit ?? 20,
+                floodEnabled: resolvedConfig.floodEnabled !== false,
               });
               logger.info(`settings persisted: mode=${resolvedConfig.sessionMode}; pinned=${resolvedConfig.pinnedSessionId || '(none)'}; credentialsChanged=${credentialsChanged}`);
             } catch (persistError) {

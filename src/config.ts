@@ -31,6 +31,32 @@ const schemaObject = Schema.object({
   historyLimit: Schema.number()
     .default(20)
     .description('群聊上下文条数：@bot 时把最近 N 条群消息一起带给 agent。设为 0 关闭'),
+  recallTrack: Schema.boolean()
+    .default(true)
+    .description('群成员撤回消息时，把群聊历史上对应的那条消息标记为「已撤回」（不往群里发通知）'),
+  msgLogEnabled: Schema.boolean()
+    .default(true)
+    .description('把收发消息写入 JSONL 消息日志（~/.dsh/.yuanbao-msglog/YYYY-MM-DD.jsonl）'),
+  atAllLimit: Schema.number()
+    .default(20)
+    .description('@全体 时最多 @ 多少人（0 = 不限制），超出按每批 20 人发送'),
+  floodEnabled: Schema.boolean()
+    .default(true)
+    .description('是否允许刷屏引擎（yuanbao_flood 工具）：把一条文本按 15 种风格反复发送'),
+  floodMaxCount: Schema.number()
+    .default(100)
+    .description('单个刷屏任务的最大发送次数（硬上限 500）'),
+  accounts: Schema.array(Schema.object({
+    id: Schema.string().required().description('稳定标识，用于会话隔离与日志（建议小写字母/数字/短横线）'),
+    label: Schema.string().description('显示名（可选）'),
+    appKey: Schema.string().default('').description('该账号的 AppKey'),
+    appSecret: Schema.string().default('').description('该账号的 AppSecret'),
+    token: Schema.string().description('预签名 token（可选）'),
+    botId: Schema.string().description('已知 bot id（可选）'),
+    enabled: Schema.boolean().default(true).description('false 时该账号不连接'),
+  }))
+    .default([])
+    .description('额外接入的元宝 bot；留空则只用顶层 appKey/appSecret 那一个'),
   processingTimeoutMs: Schema.number().default(120000).description('Agent processing timeout in ms'),
   maxReconnectAttempts: Schema.number().default(100).description('Maximum WebSocket reconnect attempts'),
   access: Schema.object({

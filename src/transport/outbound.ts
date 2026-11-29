@@ -1,19 +1,32 @@
 import type { Logger, SessionRecord, SessionEventLike, YuanbaoDshConfig } from '../types.js';
-import type { SessionManager } from '../session/manager.js';
 import { OutboundBuffer } from './outbound-buffer.js';
 import type { YuanbaoSender } from './sender.js';
 import { chunkText } from './chunker.js';
 
 export type SessionLike = { header?: { id?: string }; id?: string };
 
+/**
+ * @param resolveRecord - 跨账号按 sessionId 找会话记录（多 bot 时每个账号
+ *   一个 SessionManager，不能只查其中一个）
+ * @param resolveSender - 会话记录 → 所属账号的 sender，保证回复从收到消息
+ *   的那个 bot 发出，而不是串到别的 bot 上
+ */
 export function createOutboundHandler(
-  manager: SessionManager,
-  sender: YuanbaoSender,
+  resolveRecord: (sessionId: string) => SessionRecord | undefined,
+  resolveSender: (record: SessionRecord) => YuanbaoSender | undefined,
   config: YuanbaoDshConfig,
   logger: Logger,
   mediaStore?: MediaStore,
 ): (session: SessionLike, event: SessionEventLike) => void {
   const buffers = new Map<string, OutboundBuffer>();
+  /**
+   * 本轮是否已经用 assistant/chunk 流式发过文本。
+   *
+   * 不加这个标记会重复发：流式输出中途停顿超过 buffer 的 idle 窗口时，
+   * 前半段已经被 flush 出去；随后 assistant/message 到达，旧代码会把
+   * 「完整文本」再发一遍，用户看到两遍同样的回复。
+   */
+  const streamed = new Set<string>();
 
   return (session, event) => {
     const sessionId = session.header?.id ?? session.id;
@@ -21,21 +34,26 @@ export function createOutboundHandler(
       logger.warn(`outbound event dropped: missing sessionId; type=${event.type}`);
       return;
     }
-    const record = manager.findBySessionId(sessionId);
+    const record = resolveRecord(sessionId);
     if (!record) return;
+    const sender = resolveSender(record);
+    if (!sender) {
+      logger.warn(`outbound event dropped: no sender for account=${record.accountId}; session=${sessionId}`);
+      return;
+    }
     if (event.type === 'assistant/message' || event.type === 'turn/end') {
       logger.info(`outbound event: type=${event.type}; session=${sessionId}; target=${record.replyTarget.scope}:${record.replyTarget.targetId}`);
     }
 
     switch (event.type) {
       case 'assistant/chunk':
-        handleChunk(sessionId, record, event, buffers, sender, config, logger);
+        handleChunk(sessionId, record, event, buffers, sender, config, logger, streamed);
         break;
       case 'assistant/message':
-        handleMessage(sessionId, record, event, buffers, sender, config, logger, mediaStore);
+        handleMessage(sessionId, record, event, buffers, sender, config, logger, streamed, mediaStore);
         break;
       case 'turn/end':
-        handleTurnEnd(sessionId, record, event, buffers, sender, logger);
+        handleTurnEnd(sessionId, record, event, buffers, sender, logger, streamed);
         break;
       default:
         break;
@@ -51,6 +69,7 @@ function handleChunk(
   sender: YuanbaoSender,
   config: YuanbaoDshConfig,
   logger: Logger,
+  streamed: Set<string>,
 ): void {
   const data = event.data ?? event;
   const chunk = data.chunk as { type?: string; text?: string } | undefined;
@@ -58,6 +77,7 @@ function handleChunk(
     return;
   }
   logger.info(`outbound text delta: session=${sessionId}; chars=${chunk.text.length}`);
+  streamed.add(sessionId);
 
   let buffer = buffers.get(sessionId);
   if (!buffer) {
@@ -75,15 +95,9 @@ function handleMessage(
   sender: YuanbaoSender,
   config: YuanbaoDshConfig,
   logger: Logger,
+  streamed: Set<string>,
   mediaStore?: MediaStore,
 ): void {
-  const buffer = buffers.get(sessionId);
-  if (buffer && buffer.text.trim()) {
-    void buffer.flush();
-    buffers.delete(sessionId);
-    return;
-  }
-
   const data = event.data ?? event;
   const message = (data.message ?? event.message) as { content?: OutboundBlock[] } | undefined;
   const blocks = message?.content;
@@ -107,9 +121,26 @@ function handleMessage(
     return;
   }
 
-  logger.info(`outbound assistant/message: session=${sessionId}; chars=${text.length}; blocks=${blocks.length}; media=${mediaBlocks.length}`);
+  const buffer = buffers.get(sessionId);
+  const alreadyStreamed = streamed.has(sessionId);
+  // 有剩余缓冲说明流式输出只发了一部分；先把尾巴补完。
+  // 注意不能像旧代码那样「flush 完就 return」—— 那会把同一条消息里的
+  // 图片/文件整块丢掉。
+  const pendingTail = Boolean(buffer && buffer.text.trim());
+
+  logger.info(
+    `outbound assistant/message: session=${sessionId}; chars=${text.length}; blocks=${blocks.length}; `
+    + `media=${mediaBlocks.length}; streamed=${alreadyStreamed}; pendingTail=${pendingTail}`,
+  );
+
   void (async () => {
-    if (text) {
+    if (pendingTail && buffer) {
+      await buffer.flush();
+    }
+    buffers.delete(sessionId);
+
+    // 流式发过就不再整段重发；只有完全没有 chunk 的 provider 才走这条兜底
+    if (text && !alreadyStreamed) {
       for (const chunk of chunkText(text, config.textChunkLimit)) {
         await sender.sendText(record.replyTarget, chunk);
       }
@@ -117,6 +148,7 @@ function handleMessage(
     for (const block of mediaBlocks) {
       await sendMediaBlock(block, record, sender, mediaStore, logger);
     }
+    streamed.delete(sessionId);
   })().catch(error => {
     logger.error(`send assistant message failed: ${error instanceof Error ? error.message : String(error)}`);
   });
@@ -201,7 +233,9 @@ async function sendMediaBlock(
       data = await collectStream(mediaStore.readFileStream({ attachmentId: ref.attachmentId }));
     }
     if (!data || data.byteLength === 0) {
-      logger.warn(`outbound media skipped: empty bytes; id=${ref.attachmentId}`);
+      logger.warn(`outbound media skipped: empty bytes; id=${ref.attachmentId}; name=${name}`);
+      // 静默跳过会让用户以为「回复发完了」，其实附件凭空消失；至少说一声。
+      await sender.sendText(record.replyTarget, `[附件为空，未发送] ${name}`).catch(() => undefined);
       return;
     }
     const ok = await sender.sendMedia(record.replyTarget, name, data, name);
@@ -221,6 +255,7 @@ function handleTurnEnd(
   buffers: Map<string, OutboundBuffer>,
   sender: YuanbaoSender,
   logger: Logger,
+  streamed: Set<string>,
 ): void {
   const data = event.data ?? event;
   const reason = data.reason as { kind?: string; error?: { message?: string; code?: string }; reason?: { kind?: string } } | undefined;
@@ -231,6 +266,9 @@ function handleTurnEnd(
     void buffer.flush();
     buffers.delete(sessionId);
   }
+  // 每轮结束都清掉：否则下一轮的 assistant/message 会因为上一轮的标记
+  // 而误判「已经流式发过」，整段文本被吞掉。
+  streamed.delete(sessionId);
 
   record.replyHeartbeat?.finishIfNeeded();
   record.replyHeartbeat = undefined;

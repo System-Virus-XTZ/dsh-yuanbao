@@ -19,6 +19,26 @@ export type AccessControlConfig = {
   groupAllow: string[];
 };
 
+/**
+ * 一个额外接入的元宝 bot。
+ *
+ * 顶层 appKey/appSecret 描述「默认 bot」；`accounts` 里的每一项再开一条
+ * 独立的 WebSocket 连接、独立会话空间。id 用于日志、工具和会话隔离，
+ * 必须在整个 accounts 列表里唯一。
+ */
+export type YuanbaoAccountInput = {
+  /** 稳定标识（小写字母/数字/短横线），用于会话 key 与日志 */
+  id: string;
+  /** 人类可读名称，缺省用 id */
+  label?: string;
+  appKey?: string;
+  appSecret?: string;
+  token?: string;
+  botId?: string;
+  /** false 时该账号不连接（配置保留） */
+  enabled?: boolean;
+};
+
 export type YuanbaoDshConfig = {
   appKey: string;
   appSecret: string;
@@ -46,6 +66,23 @@ export type YuanbaoDshConfig = {
   pinnedSessionId?: string;
   /** 群聊上下文条数：@bot 时把最近 N 条群消息一起带给 agent。0 = 关闭 */
   historyLimit?: number;
+  /** 群成员撤回消息时，是否把群聊历史里那条消息标记为「已撤回」（不发通知） */
+  recallTrack?: boolean;
+  /** 是否把收发消息写入 JSONL 消息日志（~/.dsh/.yuanbao-msglog/） */
+  msgLogEnabled?: boolean;
+  /** @全体 时最多 @ 多少人（0 = 不限制）；超出会分批发送 */
+  atAllLimit?: number;
+  /** 是否允许刷屏引擎（yuanbao_flood 工具） */
+  floodEnabled?: boolean;
+  /** 单个刷屏任务的最大发送次数 */
+  floodMaxCount?: number;
+  /**
+   * 额外接入的元宝 bot 列表。
+   *
+   * 留空 = 只用顶层 appKey/appSecret 那一个 bot（原行为）。
+   * 填了之后，每个账号各开一条连接，会话、队列、刷屏任务都按账号隔离。
+   */
+  accounts?: YuanbaoAccountInput[];
   processingTimeoutMs: number;
   maxReconnectAttempts: number;
   access: AccessControlConfig;
@@ -114,6 +151,8 @@ export type YuanbaoInboundMessage = {
 
 export type ResolvedYuanbaoAccount = {
   accountId: string;
+  /** 显示名（来自 accounts[].label），工具可用它选 bot */
+  label?: string;
   enabled: boolean;
   configured: boolean;
   appKey?: string;
@@ -154,6 +193,8 @@ export type SessionEventLike = {
 export type DshAgent = {
   readonly id: string;
   readonly ctx: Context;
+  /** Lifecycle state mirrored from `agent/status`: `idle` / `running`. */
+  readonly status?: string;
   readonly session: {
     readonly id: string;
     readonly events?: readonly SessionEventLike[];
@@ -195,6 +236,8 @@ export type AgentPresetsLike = {
 };
 
 export type SessionRecord = {
+  /** 这条会话属于哪个 bot 账号（多 bot 时用于找回对应的 sender） */
+  accountId: string;
   sessionKey: string;
   sessionId: string;
   agent: DshAgent;

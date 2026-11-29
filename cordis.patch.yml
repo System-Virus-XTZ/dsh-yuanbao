@@ -10,3 +10,17 @@
         requireMention: true
         textChunkLimit: 3000
         sessionIdleTimeout: 1800000
+        # ── 多 bot（可选）──
+        # 每个账号各开一条独立 WebSocket 连接，会话/队列/刷屏任务按账号隔离，
+        # 所以两个 bot 在同一个群里也互不共享上下文。
+        # 留空 = 只用上面 appKey/appSecret 对应的那一个 bot。
+        # accounts:
+        #   - id: sales              # 稳定标识，会出现在会话 key 与日志里
+        #     label: 销售机器人
+        #     appKey: !!js process.env.YUANBAO_SALES_APP_KEY ?? ''
+        #     appSecret: !!js process.env.YUANBAO_SALES_APP_SECRET ?? ''
+        #   - id: support
+        #     label: 客服机器人
+        #     appKey: !!js process.env.YUANBAO_SUPPORT_APP_KEY ?? ''
+        #     appSecret: !!js process.env.YUANBAO_SUPPORT_APP_SECRET ?? ''
+        #     # enabled: false      # 保留配置但暂不连接

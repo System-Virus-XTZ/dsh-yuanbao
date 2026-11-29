@@ -22,6 +22,11 @@ export class SessionManager {
   private readonly evictor: IdleEvictor;
   private readonly services: ServiceReader;
 
+  /**
+   * 多 bot 共用同一个 manager：会话 key 不带账号，同一个群/私聊无论从哪个
+   * bot 进来都落到同一个 agent 会话（上下文共享）。账号只影响「回复从哪个
+   * bot 发出」，见 `SessionRecord.accountId`。
+   */
   constructor(
     ctx: Context,
     private readonly agents: DshAgentRegistry,
@@ -49,13 +54,17 @@ export class SessionManager {
     peerId: string,
     senderId: string,
     replyTarget: ReplyTarget,
+    accountId?: string,
   ): Promise<SessionRecord> {
     const key = this.sessionKey(scope, peerId);
     const existing = this.sessions.get(key);
     if (existing) {
-      this.logger.info(`session reuse in-memory: key=${key}; session=${existing.sessionId}`);
+      this.logger.info(`session reuse in-memory: key=${key}; session=${existing.sessionId}; account=${accountId ?? existing.accountId}`);
       existing.replyTarget = replyTarget;
       existing.senderId = senderId;
+      // 共享会话：记住「最后是哪个 bot 收到消息」，出站回复和默认工具发送
+      // 都按它走。显式指定 bot 的工具调用不受影响。
+      if (accountId) existing.accountId = accountId;
       existing.lastActivity = Date.now();
       return existing;
     }
@@ -129,6 +138,7 @@ export class SessionManager {
     }
 
     const record: SessionRecord = {
+      accountId: accountId ?? 'default',
       sessionKey: key,
       sessionId,
       agent,
@@ -149,6 +159,33 @@ export class SessionManager {
       if (record.sessionId === sessionId) return record;
     }
     return undefined;
+  }
+
+  /**
+   * 中断当前会话正在跑的轮次。
+   *
+   * 直接使用 DSH 的取消语义 `agent.cancel({ kind: 'user' })`：正在流式输出的
+   * 回复会立即中断，turn 以 `aborted` 收尾。agent 空闲时调用是无害空操作，
+   * 所以这里不需要（也无法可靠地）预判「到底在不在跑」。
+   *
+   * @returns found=false 表示该群/私聊还没有建过会话
+   */
+  async cancel(scope: ChatScope, peerId: string): Promise<{ found: boolean; sessionId?: string }> {
+    const key = this.sessionKey(scope, peerId);
+    const record = this.sessions.get(key);
+    if (!record) return { found: false };
+
+    record.agent.cancel({ kind: 'user' });
+    record.replyHeartbeat?.finishIfNeeded();
+    record.replyHeartbeat = undefined;
+    record.lastActivity = Date.now();
+    this.logger.info(`session cancel requested: key=${key}; session=${record.sessionId}`);
+    return { found: true, sessionId: record.sessionId };
+  }
+
+  /** 当前模型路由（插件 config 优先，否则宿主 agent-default-model）。 */
+  getModelRoute(): { provider: string; model: string } | undefined {
+    return this.resolveModelRoute();
   }
 
   async remove(scope: ChatScope, peerId: string): Promise<void> {
@@ -188,15 +225,32 @@ export class SessionManager {
   getStatus(scope: ChatScope, peerId: string): string {
     const key = this.sessionKey(scope, peerId);
     const record = this.sessions.get(key);
-    if (!record) return 'No active Yuanbao DSH session.';
+    const mode = this.config.sessionMode ?? 'per-peer';
+    const queued = this.queues.has(key) ? 'yes' : 'no';
+    if (!record) {
+      return [
+        '元宝会话状态：尚未建立',
+        `scope: ${scope}`,
+        `mode: ${mode}`,
+      ].join('\n');
+    }
     const events = record.agent.session.events?.length ?? 0;
     return [
-      'Yuanbao DSH session',
+      '元宝会话状态',
       `scope: ${record.scope}`,
       `sessionId: ${record.sessionId}`,
+      `mode: ${mode}`,
+      `agent: ${record.agent.status ?? 'unknown'}`,
       `events: ${events}`,
+      `queued: ${queued}`,
       `lastActivity: ${new Date(record.lastActivity).toISOString()}`,
     ].join('\n');
+  }
+
+  /** pinned 模式当前是否生效、生效到哪个会话。 */
+  private pinnedTarget(): string {
+    if ((this.config.sessionMode ?? 'per-peer') !== 'pinned') return '';
+    return (this.config.pinnedSessionId ?? '').trim();
   }
 
   private sessionKey(scope: ChatScope, peerId: string): string {
@@ -204,24 +258,25 @@ export class SessionManager {
     // per-peer（默认，原版行为）：每个群聊/私聊各开一个会话，key 里带 scope + peerId。
     // pinned：所有消息都路由到同一个 key，于是都进 pinnedSessionId 那个会话。
     //
+    // key 里**不带账号**：多 bot 共用会话是刻意的 —— 同一个群里 A、B 两个
+    // bot 收到的消息进同一个 agent 上下文，避免各说各话。
+    //
     // 为什么用固定 key 而不是「先拿 pinnedSessionId 去查 agent」：
     //   getOrCreate 的整个流程（复用内存记录 / 查活跃 agent / 创建）都挂在 key 上，
     //   只要 key 相同，后续所有路径自然都会落到同一个会话，改动面最小。
-    const mode = this.config.sessionMode ?? 'per-peer';
-    const pinned = (this.config.pinnedSessionId ?? '').trim();
-    if (mode === 'pinned' && pinned) {
+    const pinned = this.pinnedTarget();
+    if (pinned) {
       // 用 pinnedSessionId 本身当 key 的后缀，保证「同一个 pinned 会话」稳定复用一个 record
-      return `yuanbao:${this.config.appKey || 'unknown'}:pinned:${pinned}`;
+      return `yuanbao:pinned:${pinned}`;
     }
-    return `yuanbao:${this.config.appKey || 'unknown'}:${scope}:${peerId}`;
+    return `yuanbao:${scope}:${peerId}`;
   }
 
   private deriveSessionId(key: string): string {
     // pinned 模式：直接用用户指定的会话 ID，不要再哈希成新 UUID ——
     // 否则「指定会话」会变成一个全新的空会话，达不到引流的目的。
-    const mode = this.config.sessionMode ?? 'per-peer';
-    const pinned = (this.config.pinnedSessionId ?? '').trim();
-    if (mode === 'pinned' && pinned) {
+    const pinned = this.pinnedTarget();
+    if (pinned) {
       return pinned;
     }
     const hash = createHash('sha256').update(key).digest('hex');

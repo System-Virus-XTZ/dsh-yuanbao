@@ -14,8 +14,49 @@ import { createReplyHeartbeatController } from './transport/heartbeat.js';
 import { handleBuiltinCommand } from './commands.js';
 import { buildMediaBlocks, downloadMedia, extractMedias, guessImageMediaType, IMAGE_MEDIA_TYPES, type InboundMedia } from './media.js';
 import { formatQuoteContext, parseQuote, resolveQuoteMedia, type QuoteInfo } from './quote.js';
-import { consumeText, deriveChatKey, lastMessage, recentText, rememberLastMessage, rememberMedia, rememberText, schedulePersist, type TextHistoryEntry } from './chat-history.js';
+import { consumeText, deriveChatKey, findTextEntry, lastMessage, recentText, rememberLastMessage, rememberMedia, rememberText, schedulePersist, type TextHistoryEntry } from './chat-history.js';
 import type { AttachmentStoreLike } from './media.js';
+import { handleRecall, isRecallEvent } from './recall.js';
+import { recordMessage } from './msg-log.js';
+import type { FloodEngine } from './flood.js';
+
+/**
+ * 入站消息去重。
+ *
+ * WebSocket 重连后平台可能重推最近的消息；不去重的话同一句话会进两次
+ * agent 上下文，模型会把它当成「用户又说了一遍」。这里只记 id 本身，
+ * 不记内容，内存占用可以忽略。
+ */
+const seenInboundIds = new Set<string>();
+const SEEN_MAX = 2000;
+
+/**
+ * 只查询，不标记。
+ *
+ * 查询和标记必须分开：多个 bot 在同一个群里会各自收到同一条消息，
+ * 如果在「还没判断有没有 @ 我」的时候就标记，那么 A bot 因为没被 @ 而丢弃，
+ * B bot 真正被 @ 时也会被当成重复而跳过 —— 消息就彻底没人回了。
+ * 只有确认要处理的路径才调用 {@link markMessageSeen}。
+ */
+function isSeenMessage(msgId: string | undefined): boolean {
+  const id = (msgId ?? '').trim();
+  if (!id) return false;
+  return seenInboundIds.has(id);
+}
+
+function markMessageSeen(msgId: string | undefined): void {
+  const id = (msgId ?? '').trim();
+  if (!id) return;
+  seenInboundIds.add(id);
+  if (seenInboundIds.size > SEEN_MAX) {
+    // Set 迭代顺序即插入顺序，丢最早的一批即可。
+    let drop = SEEN_MAX - Math.floor(SEEN_MAX / 2);
+    for (const old of seenInboundIds) {
+      seenInboundIds.delete(old);
+      if (--drop <= 0) break;
+    }
+  }
+}
 
 /**
  * 每个群里「我这个 bot 叫什么」的缓存。
@@ -39,16 +80,20 @@ async function resolveBotDisplayName(
   groupCode: string | undefined,
   botId: string,
   logger: Logger,
+  accountId: string,
 ): Promise<string> {
   if (!groupCode || !botId) return '';
-  const cached = botDisplayNameCache.get(groupCode);
+  // 缓存 key 必须带账号：多 bot 在同一个群里各有各的显示名，共用 groupCode
+  // 会让第二个 bot 拿到第一个 bot 的名字。
+  const cacheKey = `${accountId}:${groupCode}`;
+  const cached = botDisplayNameCache.get(cacheKey);
   if (cached !== undefined) return cached;
 
   const members = await sender.listGroupMembers(groupCode);
   const self = members.find(m => m.userId === botId);
   const name = self?.nickName?.trim() ?? '';
   // 查不到也写进缓存（空串），避免每条消息都重试同一个失败的请求。
-  botDisplayNameCache.set(groupCode, name);
+  botDisplayNameCache.set(cacheKey, name);
   if (name) {
     logger.info(`bot display name resolved: group=${groupCode}; bot=${botId}; name=${name}`);
   } else {
@@ -66,11 +111,36 @@ export async function handleInbound(params: {
   logger: Logger;
   /** DSH attachment store, used to persist inbound images/files for the agent. */
   attachments?: AttachmentStoreLike;
+  /** 刷屏引擎，`/stop` 时一并刹车 */
+  flood?: FloodEngine;
+  /** 消息来自哪个 bot 账号（只影响回复从哪个 bot 发出与日志，不影响会话/历史） */
+  accountId: string;
 }): Promise<void> {
-  const { msg, isGroup, manager, sender, config, logger, attachments } = params;
+  const { msg, isGroup, manager, sender, config, logger, attachments, flood, accountId } = params;
   const scope: ChatScope = isGroup ? 'group' : 'c2c';
   const peerId = isGroup ? msg.group_code : msg.from_account;
   const senderId = msg.from_account;
+
+  // 撤回事件走独立路径：它没有 msg_body，也可能没有 from_account，
+  // 不能落进下面「必须有 peerId + senderId」的普通消息校验。
+  // 访问策略仍要生效：不在 allowlist 里的群不该收到撤回通知。
+  if (isRecallEvent(msg)) {
+    if (isSeenMessage(msg.msg_id)) {
+      logger.info(`recall event dropped: duplicate; id=${msg.msg_id ?? ''}`);
+      return;
+    }
+    const recallGroup = (msg.group_code ?? '').trim();
+    const groupBlocked = config.access.groupMode === 'disabled'
+      || (config.access.groupMode === 'allowlist' && !config.access.groupAllow.includes(recallGroup));
+    if (groupBlocked) {
+      logger.info(`recall event dropped by access policy: group=${recallGroup}; mode=${config.access.groupMode}`);
+      return;
+    }
+    markMessageSeen(msg.msg_id);
+    await handleRecall({ msg, config, logger, accountId });
+    return;
+  }
+
   logger.info(`inbound received: scope=${scope}; peer=${peerId ?? ''}; sender=${senderId ?? ''}; to=${msg.to_account ?? ''}; msgId=${msg.msg_id ?? ''}; body=${msg.msg_body?.length ?? 0}`);
   if (!peerId || !senderId) {
     logger.warn(`inbound dropped: missing peerId or senderId; scope=${scope}; peer=${peerId ?? ''}; sender=${senderId ?? ''}`);
@@ -154,9 +224,8 @@ export async function handleInbound(params: {
     // 用媒体历史就会误判成「上一条还是那张图」。
     const last = prevMessage;
     if (last && last.senderId === msg.from_account) {
-      // 严格条件：上一条必须**只有图片**，且至少一张。
-      // 混着文件、或纯文件、或纯文字，都不触发。
-      const onlyImages = last.medias.length > 0 && last.medias.every(m => m.kind === 'image');
+      // 撤回过的图片不能再自动带上：撤回的语义就是「当它没发过」。
+      const onlyImages = !last.recalled && last.medias.length > 0 && last.medias.every(m => m.kind === 'image');
       if (onlyImages) {
         // 一次发多张时全部带上，不是只取第一张
         for (const m of last.medias) {
@@ -170,6 +239,8 @@ export async function handleInbound(params: {
           });
         }
         logger.info(`inbound auto-image: 上一条是同一人发的纯图片，自动附带 ${autoImages.length} 张`);
+      } else if (last.recalled) {
+        logger.info('inbound auto-image skipped: 上一条图片已被撤回');
       } else {
         logger.info(`inbound auto-image skipped: 上一条不是纯图片（kinds=${last.mediaKinds.join(',') || 'none'}）`);
       }
@@ -192,12 +263,18 @@ export async function handleInbound(params: {
   // 记录当前这条消息（同样在 @bot 检查之前）。
   // 没 @bot 的消息会被 requireMention 丢掉，但它已经进了历史，
   // 下次有人 @bot 时就能看到它。
-  if (isGroup && historyLimit > 0) {
+  const historyBody = stripMention(extracted, config.botId || msg.to_account || sender.getAccount().botId || '');
+  // 斜杠命令不是聊天内容：记进历史的话，下次 @bot 时上下文里会多出
+  // 「某人: /stop」「某人: /help」，模型可能把它当成待处理的任务。
+  const isCommand = historyBody.startsWith('/');
+  if (isGroup && historyLimit > 0 && !isCommand) {
     rememberText(chatKey, {
       messageId: msg.msg_id,
+      // 平台可能给字符串序号；撤回事件按序号回查时必须能对上
+      ...(Number(msg.msg_seq) > 0 ? { messageSeq: Number(msg.msg_seq) } : {}),
       sender: msg.sender_nickname ?? msg.from_account ?? 'unknown',
       senderId: msg.from_account,
-      body: stripMention(extracted, config.botId || msg.to_account || sender.getAccount().botId || ''),
+      body: historyBody,
     });
     schedulePersist(logger);
   }
@@ -250,6 +327,16 @@ export async function handleInbound(params: {
     return;
   }
 
+  // ── 共享去重 ──
+  // 到这里才算「这条消息真的要被处理」。多 bot 同群时平台会把同一条消息
+  // 分别推给每个 bot，共享会话下只应处理一次；但在 @mention 判定之前标记
+  // 会让「A 没被 @ 丢弃、B 被 @ 也被丢」—— 所以标记放在这里。
+  if (isSeenMessage(msg.msg_id)) {
+    logger.info(`inbound dropped: duplicate message id (handled by another bot or retry); id=${msg.msg_id ?? ''}; account=${accountId}`);
+    return;
+  }
+  markMessageSeen(msg.msg_id);
+
   const text = stripMention(extracted, botIdentity).trim();
 
   // ── 引用消息 ──
@@ -257,9 +344,14 @@ export async function handleInbound(params: {
   // 实际发的是「引用那条图片 + @我 + 一句文字」。
   // 引用信息在消息级的 cloud_custom_data 里，不在 msg_body。
   const quote = parseQuote(msg.cloud_custom_data);
+  // 被引用的消息可能已经被撤回：这时既不能展开原内容，也不能附实体。
+  const quoteRecalled = quote?.id ? findTextEntry(chatKey, { messageId: quote.id }) : undefined;
+  const quoteRecall = quoteRecalled?.recalled
+    ? { by: quoteRecalled.recalledBy }
+    : undefined;
   const quoteMedias = quote ? resolveQuoteMedia(quote, chatKey) : [];
   if (quote) {
-    logger.info(`inbound quote detected: type=${quote.type ?? '?'}; hasDesc=${Boolean(quote.desc)}; id=${quote.id ?? ''}; mediaResolved=${quoteMedias.length}`);
+    logger.info(`inbound quote detected: type=${quote.type ?? '?'}; hasDesc=${Boolean(quote.desc)}; id=${quote.id ?? ''}; mediaResolved=${quoteMedias.length}; recalled=${quoteRecall ? 'yes' : 'no'}`);
   }
 
   const replyTarget: ReplyTarget = {
@@ -272,7 +364,7 @@ export async function handleInbound(params: {
     traceId: msg.trace_id,
   };
 
-  if (await handleBuiltinCommand({ text, scope, peerId, replyTarget, manager, sender, logger })) {
+  if (await handleBuiltinCommand({ text, scope, peerId, replyTarget, manager, sender, logger, config, flood })) {
     logger.info(`inbound handled by builtin command: ${preview(text)}`);
     return;
   }
@@ -280,18 +372,37 @@ export async function handleInbound(params: {
   // 群聊里 agent 需要知道自己叫什么。名字从群成员列表按 bot id 反查，
   // 每个群只查一次（进程内缓存，DSH 重启后重查）。
   const botDisplayName = scope === 'group'
-    ? await resolveBotDisplayName(sender, msg.group_code, botIdentity, logger)
+    ? await resolveBotDisplayName(sender, msg.group_code, botIdentity, logger, accountId)
     : '';
 
-  const body = buildAgentBody({ msg, text, scope, mentioned, config, quote, quoteMedias, history: pendingHistory, botIdentity, botDisplayName, autoImages });
+  const body = buildAgentBody({ msg, text, scope, mentioned, config, quote, quoteMedias, quoteRecall, history: pendingHistory, botIdentity, botDisplayName, autoImages });
   if (!body.trim()) {
     logger.warn('inbound dropped: empty agent body');
     return;
   }
 
+  // 消息日志：只记文本和媒体的元信息（不记带时效签名的 URL）
+  const loggedMedia = [...ownMedias, ...quoteMedias, ...autoImages].map(m => ({
+    kind: m.kind,
+    name: m.name,
+  }));
+  recordMessage(config, {
+    direction: 'in',
+    accountId,
+    scope,
+    peer: isGroup ? `group:${peerId}` : `direct:${peerId}`,
+    ...(isGroup ? { groupCode: msg.group_code, groupName: msg.group_name } : {}),
+    senderId: msg.from_account,
+    senderName: msg.sender_nickname,
+    messageId: msg.msg_id,
+    kind: loggedMedia.length > 0 ? 'media' : 'text',
+    text,
+    ...(loggedMedia.length > 0 ? { media: loggedMedia } : {}),
+  }, logger);
+
   logger.info(`inbound enqueue: scope=${scope}; peer=${peerId}; bodyChars=${body.length}; preview=${preview(text)}`);
   await manager.enqueue(scope, peerId, async () => {
-    const record = await manager.getOrCreate(scope, peerId, senderId, replyTarget);
+    const record = await manager.getOrCreate(scope, peerId, senderId, replyTarget, accountId);
     const content: ContentBlock[] = [{ type: 'text', text: body }];
     // Attach images/files so the agent can actually inspect them. Failures are
     // logged and skipped: losing media must not lose the accompanying text.
@@ -300,7 +411,15 @@ export async function handleInbound(params: {
     if (attachments) {
       logger.info(`inbound media diag: store keys=${Object.keys(attachments).join(',')}; hasSaveImage=${typeof (attachments as { saveImage?: unknown }).saveImage}`);
     }
-    let mediaBlocks = await buildMediaBlocks({ body: msgBody, attachments, logger });
+    // 入站媒体必须先把 resourceId 地址换成 COS 地址，否则下载一律 401。
+    // 引用媒体与自动附图之前各自处理了这一步，普通消息体却漏了 —— 结果
+    // 用户直发的图片一直下载失败，只有被引用/紧跟 @bot 时才看得到。
+    let mediaBlocks = await buildMediaBlocks({
+      body: msgBody,
+      attachments,
+      logger,
+      resolveUrl: rawUrl => sender.resolveDownloadUrl(rawUrl),
+    });
     logger.info(`inbound media diag: ownBlocks=${mediaBlocks.length}`);
     // 引用的图片/文件也要附上，否则 agent 只看到「[引用消息]」却看不到内容
     //
@@ -342,11 +461,12 @@ export async function handleInbound(params: {
                 data: downloaded.data,
                 name: media.name,
               });
-              mediaBlocks = mediaBlocks.concat([{ type: 'file', attachment: ref } as unknown as ContentBlock]);
+              mediaBlocks = mediaBlocks.concat([renderFileHandle(attachments, ref, media.name, downloaded.data.byteLength)]);
               logger.info(`inbound quoted media attached as file: name=${media.name}; bytes=${downloaded.data.byteLength}`);
             }
           } else {
             logger.warn(`inbound quoted media download failed: name=${media.name}; url=${media.url.slice(0, 100)}`);
+            mediaBlocks = mediaBlocks.concat([textContent(`[文件: ${media.name}（下载失败）]`)]);
           }
         } catch (error) {
           logger.warn(`inbound quoted media attach failed: ${media.name}; ${error instanceof Error ? error.message : String(error)}`);
@@ -379,12 +499,17 @@ export async function handleInbound(params: {
               });
               mediaBlocks = mediaBlocks.concat([{ type: 'image', attachment: ref } as unknown as ContentBlock]);
               logger.info(`inbound auto-image attached: name=${image.name}; bytes=${downloaded.data.byteLength}`);
+            } else {
+              mediaBlocks = mediaBlocks.concat([textContent(`[图片: ${image.name}（格式不支持: ${mediaType ?? 'unknown'}）]`)]);
             }
           } else {
             logger.warn(`inbound auto-image download failed: name=${image.name}`);
+            mediaBlocks = mediaBlocks.concat([textContent(`[图片: ${image.name}（下载失败）]`)]);
           }
         } catch (error) {
-          logger.warn(`inbound auto-image attach failed: ${image.name}; ${error instanceof Error ? error.message : String(error)}`);
+          const reason = error instanceof Error ? error.message : String(error);
+          logger.warn(`inbound auto-image attach failed: ${image.name}; ${reason}`);
+          mediaBlocks = mediaBlocks.concat([textContent(`[图片: ${image.name}（保存失败: ${reason}）]`)]);
         }
       }
     }
@@ -530,6 +655,8 @@ function buildAgentBody(params: {
   quote?: QuoteInfo;
   /** 引用里回查到的媒体实体（可能多个） */
   quoteMedias?: InboundMedia[];
+  /** 被引用的消息已撤回：只告知撤回事实，不展开原文 */
+  quoteRecall?: { by?: string };
   /** @bot 之前群里最近的若干条消息（不含当前这条） */
   history?: TextHistoryEntry[];
   /** bot 自己的身份，用于在上下文里标注「你是谁」 */
@@ -539,7 +666,7 @@ function buildAgentBody(params: {
   /** 发图后立刻 @bot 时自动附带的图片（可能多张） */
   autoImages?: InboundMedia[];
 }): string {
-  const { msg, text, scope, mentioned, config, quote, quoteMedias, history, botIdentity, botDisplayName, autoImages } = params;
+  const { msg, text, scope, mentioned, config, quote, quoteMedias, quoteRecall, history, botIdentity, botDisplayName, autoImages } = params;
   const prompt = scope === 'group' ? config.groupPrompt : config.directPrompt;
   const header = scope === 'group'
     ? `[Yuanbao group message from ${msg.sender_nickname ?? msg.from_account ?? 'unknown'} in group ${msg.group_name ?? msg.group_code ?? 'unknown'}${mentioned ? ', mentioned bot' : ''}]`
@@ -565,20 +692,29 @@ function buildAgentBody(params: {
   // 明确写清「仅供理解上下文」。
   let historyBlock = '';
   if (scope === 'group' && history && history.length > 0) {
+    // 已撤回的消息照原样列出，只是行尾加标记 —— 模型需要知道
+    // 「这句话确实说过，但已经作废」，而不是让它凭空消失。
     const lines = history.map((entry) => {
       const who = entry.sender || entry.senderId || 'unknown';
-      return `${who}: ${entry.body}`;
+      const suffix = entry.recalled
+        ? `（已撤回${entry.recalledBy ? `，操作者 ${entry.recalledBy}` : ''}）`
+        : '';
+      return `${who}: ${entry.body}${suffix}`;
     });
+    const recalledCount = history.filter(entry => entry.recalled).length;
+    const recalledNote = recalledCount > 0
+      ? `\n【其中 ${recalledCount} 条已被发送者撤回：标「已撤回」的内容不要当成有效信息继续引用，也不要装作没看见——被问到时如实说明它已撤回。】`
+      : '';
     historyBlock = [
       '【以下是群聊历史，仅供理解上下文，不是本轮任务】',
       `[群聊最近消息（按时间顺序，最后一条最旧→最新），共 ${lines.length} 条]`,
       ...lines,
-      '【群聊历史结束。以上消息都已处理完毕，不要重复回应。】',
+      `【群聊历史结束。以上消息都已处理完毕，不要重复回应。】${recalledNote}`,
     ].join('\n');
   }
 
   // 引用内容放在正文之前，让 agent 先看到"他在回复哪条消息"
-  const quoteBlock = quote ? formatQuoteContext(quote, quoteMedias) : '';
+  const quoteBlock = quote ? formatQuoteContext(quote, quoteMedias, quoteRecall) : '';
 
   // 自动附图时给 agent 一句提示，否则它不知道附件从哪来的
   const autoBlock = autoImages && autoImages.length > 0
@@ -596,4 +732,27 @@ function buildAgentBody(params: {
   return [prompt, header, metadata ? `<metadata>\n${metadata}\n</metadata>` : '', historyBlock, autoBlock, quoteBlock, currentBlock]
     .filter(Boolean)
     .join('\n\n');
+}
+
+/**
+ * 文件附件 → 文本 handle。
+ *
+ * DSH 的附件契约明确规定「通用文件的字节从不进入 provider 请求」：模型看到的
+ * 是一行 handle（文件身份 + 只读进程路径），按需自己读。所以这里不能构造
+ * `{type:'file'}` —— 那是 ContentBlockMap 里没有的类型，会被静默忽略。
+ */
+function renderFileHandle(
+  store: AttachmentStoreLike,
+  ref: unknown,
+  name: string,
+  bytes: number,
+): ContentBlock {
+  const hostPath = store.fileHostPath?.(ref);
+  return textContent(hostPath
+    ? `[文件: ${name}（${bytes} 字节）] 只读路径: ${hostPath}`
+    : `[文件: ${name}（${bytes} 字节）] 已保存为附件，可用文件读取工具按名称定位`);
+}
+
+function textContent(text: string): ContentBlock {
+  return { type: 'text', text } as ContentBlock;
 }

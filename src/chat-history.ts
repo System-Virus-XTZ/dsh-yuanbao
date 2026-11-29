@@ -17,6 +17,7 @@
  *   所以在丢弃之前先记进历史，@bot 时就能带上上下文。
  */
 
+import { homedir as osHomedir } from 'node:os';
 import type { InboundMedia } from './media.js';
 
 /** 一条媒体历史记录 */
@@ -29,12 +30,20 @@ export type MediaHistoryEntry = {
   timestamp: number;
   /** 这条消息携带的媒体 */
   medias: Array<{ url: string; name?: string; kind?: 'image' | 'file' }>;
+  /** 该消息后来被撤回：引用它时不能再把已撤回的媒体递给模型 */
+  recalled?: boolean;
+  /** 撤回操作者（昵称或账号） */
+  recalledBy?: string;
+  /** 撤回时间戳（ms） */
+  recalledAt?: number;
 };
 
 /** 一条文本历史记录 */
 export type TextHistoryEntry = {
   /** 消息 id */
   messageId?: string;
+  /** 消息序号（撤回事件只用 msg_seq 定位时用得上） */
+  messageSeq?: number;
   /** 发送者昵称（优先）或账号 */
   sender: string;
   /** 发送者账号（稳定标识） */
@@ -43,6 +52,19 @@ export type TextHistoryEntry = {
   body: string;
   /** 消息时间戳（ms） */
   timestamp: number;
+  /**
+   * 该消息已被撤回。
+   *
+   * 撤回不是「往历史里补一条通知」，而是给原消息打标记：拼上下文时
+   * 这一行会带上「（已撤回，操作者 X）」，模型看到的仍是同一句话，
+   * 只是知道它现在作废了 —— 比凭空多出一条 system 消息更贴近群里
+   * 真实发生的事，也不会让模型误以为"有人说了这句话"。
+   */
+  recalled?: boolean;
+  /** 撤回操作者（昵称或账号） */
+  recalledBy?: string;
+  /** 撤回时间戳（ms） */
+  recalledAt?: number;
 };
 
 /** 媒体历史每个会话保留多少条 */
@@ -75,6 +97,8 @@ export type LastMessageEntry = {
   mediaKinds: Array<'image' | 'file'>;
   /** 媒体列表（供自动附图使用） */
   medias: Array<{ url: string; name?: string; kind?: 'image' | 'file' }>;
+  /** 这条消息已被撤回：「发图后立刻 @bot」不能再把它自动带上 */
+  recalled?: boolean;
   /** 记录时间 */
   timestamp: number;
 };
@@ -83,9 +107,17 @@ export const chatLastMessage = new Map<string, LastMessageEntry>();
 
 /**
  * 生成会话级缓存键。
- * 群聊用 group:{groupCode}，私聊用 direct:{fromAccount}。
+ * 群聊用 `group:{groupCode}`，私聊用 `direct:{fromAccount}`。
+ *
+ * 键里**不含账号**：多 bot 在同一个群里共享同一份历史与撤回记录，
+ * 同一个 agent 会话能看到所有 bot 收到的上下文。
+ * （同一条群消息会被多个 bot 各推一次，`rememberText` 按 messageId 去重。）
  */
-export function deriveChatKey(isGroup: boolean, groupCode?: string, fromAccount?: string): string {
+export function deriveChatKey(
+  isGroup: boolean,
+  groupCode?: string,
+  fromAccount?: string,
+): string {
   if (isGroup && groupCode) return `group:${groupCode}`;
   return `direct:${fromAccount || 'unknown'}`;
 }
@@ -102,14 +134,18 @@ export function deriveChatKey(isGroup: boolean, groupCode?: string, fromAccount?
  */
 export function rememberText(
   chatKey: string,
-  entry: { messageId?: string; sender: string; senderId?: string; body: string },
+  entry: { messageId?: string; messageSeq?: number; sender: string; senderId?: string; body: string },
 ): void {
   const body = (entry.body || '').trim();
   if (!body) return;
 
   const list = chatTextHistories.get(chatKey) ?? [];
+  // 共享历史下，同一个群消息会被每个在群里的 bot 各推一次；
+  // 按 messageId 去重，否则一句话会在上下文里出现 N 遍。
+  if (entry.messageId && list.some(item => item.messageId === entry.messageId)) return;
   list.push({
     messageId: entry.messageId,
+    messageSeq: entry.messageSeq,
     sender: entry.sender,
     senderId: entry.senderId,
     body,
@@ -252,6 +288,78 @@ export function latestMedia(chatKey: string): MediaHistoryEntry | undefined {
   return list[list.length - 1];
 }
 
+/**
+ * 按 msg_id / msg_seq 找回一条文本历史。
+ *
+ * 撤回事件只带消息序号，不带内容，只能靠这里回查原消息。
+ * 从后往前找：撤回通常针对较新的消息。
+ */
+export function findTextEntry(
+  chatKey: string,
+  ref: { messageId?: string; messageSeq?: number },
+): TextHistoryEntry | undefined {
+  const list = chatTextHistories.get(chatKey);
+  if (!list || list.length === 0) return undefined;
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const item = list[i];
+    if (!item) continue;
+    if (ref.messageId && item.messageId === ref.messageId) return item;
+    if (ref.messageSeq && item.messageSeq === ref.messageSeq) return item;
+  }
+  return undefined;
+}
+
+/**
+ * 把一条历史消息标记为「已撤回」。
+ *
+ * 不删除、不重写正文：模型需要看到原本说了什么，再看到它作废了。
+ * 只删除的话，上下文里那条消息凭空消失，模型会以为没人说过这话；
+ * 追加一条 system 消息的话，模型可能把通知本身当成用户在说话。
+ *
+ * @returns 命中的历史条目；没找到返回 undefined（说明撤回的消息
+ *   从来没进过历史，比如它早于 historyLimit 或本来就没正文）。
+ */
+export function markTextRecalled(
+  chatKey: string,
+  ref: { messageId?: string; messageSeq?: number },
+  by: string,
+): TextHistoryEntry | undefined {
+  const entry = findTextEntry(chatKey, ref);
+  if (!entry) return undefined;
+  entry.recalled = true;
+  entry.recalledBy = by;
+  entry.recalledAt = Date.now();
+  return entry;
+}
+
+/**
+ * 把一条媒体历史标记为「已撤回」。
+ *
+ * 引用一条已撤回的图片时，不能把它的实体再递给模型 ——
+ * 用户撤回图就是不想让它再被看见/被讨论。
+ */
+export function markMediaRecalled(
+  chatKey: string,
+  ref: { messageId?: string },
+  by: string,
+): MediaHistoryEntry | undefined {
+  const entry = findMediaByMessageId(chatKey, ref.messageId);
+  if (entry) {
+    entry.recalled = true;
+    entry.recalledBy = by;
+    entry.recalledAt = Date.now();
+  }
+
+  // 「最后一条消息」也要一起标记：它是「发图后立刻 @bot」自动附图的依据，
+  // 不标的话，用户撤回图片后紧接着 @bot，插件还会把那张已撤回的图带上。
+  const last = chatLastMessage.get(chatKey);
+  if (last && ref.messageId && last.messageId === ref.messageId) {
+    last.recalled = true;
+  }
+
+  return entry;
+}
+
 /** 清空某个会话的全部历史（会话结束时调用） */
 export function clearChatHistory(chatKey: string): void {
   chatMediaHistories.delete(chatKey);
@@ -282,8 +390,11 @@ type PersistedShape = {
 };
 
 function historyPath(): string {
+  // 顺序：DSH_HOME → $HOME/.dsh → os.homedir()/.dsh。
+  // 最后一级不能省：systemd 起的进程经常没有 HOME（本机 dsh.service 就是），
+  // 少了它整个持久化会静默失效 —— 文件写不出来，也不会报错。
   const home = process.env.DSH_HOME
-    || (process.env.HOME ? `${process.env.HOME}/.dsh` : '');
+    || (process.env.HOME ? `${process.env.HOME}/.dsh` : `${osHomedir()}/.dsh`);
   if (!home) return '';
   return `${home}/${HISTORY_FILE}`;
 }
